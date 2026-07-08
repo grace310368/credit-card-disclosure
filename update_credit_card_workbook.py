@@ -442,10 +442,10 @@ def infer_target_month_from_results(results: dict[str, dict[str, Any]]) -> str:
         months.add(parse_roc_month(str(data_month)))
     if not months:
         raise ValueError("summary JSON 中找不到可推定 target month 的 data_month")
-    if len(months) > 1:
-        readable = sorted(roc_month_text(year, month) for year, month in months)
-        raise ValueError(f"summary JSON 出現多個月份，無法自動判定 --month：{readable}")
-    year, month = next(iter(months))
+    # 各家銀行官方公布時間不一，抓取結果可能同時出現多個月份。
+    # 以「最新月份」作為本次要寫入的目標月；公布較慢、仍停留在較舊月份的銀行，
+    # 該月 block 會維持空白，交由後續銀行局回補（run_bank_bureau_bank_backfill.py）補齊。
+    year, month = max(months)
     return roc_month_text(year, month)
 
 
@@ -528,14 +528,35 @@ def validate_results_for_write(results: dict[str, dict[str, Any]], allow_partial
         raise ValueError(f"summary JSON 缺少銀行資料：{missing_banks}")
 
 
-def write_bank_rows_to_block(ws, index_map: dict[str, int], block_info: dict[str, Any], results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def write_bank_rows_to_block(
+    ws,
+    index_map: dict[str, int],
+    block_info: dict[str, Any],
+    results: dict[str, dict[str, Any]],
+    target_month: str | None = None,
+) -> dict[str, Any]:
     updated_rows = 0
     written_fields: set[str] = set()
+    skipped_other_month: list[dict[str, Any]] = []
+
+    target_roc = parse_roc_month(target_month) if target_month else None
 
     for bank_key in BANK_ORDER:
         item = results.get(bank_key)
         if item is None:
             continue
+        # 只把資料月份與目標月份相符的銀行寫進本月 block。
+        # 公布較慢、仍停留在舊月份的銀行先跳過，避免舊資料被貼到最新月 block；
+        # 這些空白會由後續銀行局回補處理。data_month 缺漏時維持原本行為（照寫）。
+        if target_roc is not None:
+            data_month = item.get("data_month")
+            if data_month:
+                try:
+                    if parse_roc_month(str(data_month)) != target_roc:
+                        skipped_other_month.append({"bank": bank_key, "data_month": data_month})
+                        continue
+                except ValueError:
+                    pass
         row_no = block_info["item_to_row"][BANK_NAMES[bank_key]]
         for field in WRITABLE_FIELDS:
             column = index_map.get(field)
@@ -554,6 +575,7 @@ def write_bank_rows_to_block(ws, index_map: dict[str, int], block_info: dict[str
     return {
         "bank_rows_updated": updated_rows,
         "written_fields": [FIELD_ALIASES[field][0] for field in WRITABLE_FIELDS if field in written_fields],
+        "skipped_other_month": skipped_other_month,
     }
 
 
@@ -1252,7 +1274,12 @@ def main() -> None:
 
         block_info = find_or_create_month_block(ws, index_map, ad_year(roc_year), month_number)
         refresh_block_metadata(ws, index_map, block_info, ad_year(roc_year), month_number)
-        block_write_summary = write_bank_rows_to_block(ws, index_map, block_info, results or {})
+        block_write_summary = write_bank_rows_to_block(ws, index_map, block_info, results or {}, target_month)
+        for skipped in block_write_summary.get("skipped_other_month", []):
+            warnings.append(
+                f"銀行 {skipped['bank']} 的資料月份為 {skipped['data_month']}，"
+                f"與目標月份 {target_month} 不符，已跳過本月寫入，將由銀行局回補補齊。"
+            )
 
         set_full_calc_on_load(wb)
         wb.save(workbook_path)
@@ -1274,16 +1301,20 @@ def main() -> None:
     if not args.skip_jcic_avg_cards and not backfill_base_month and not args.market_only:
         raise ValueError("一般月更新模式若要更新 JCIC，請提供 --base-month，或提供可推定月份的 --summary / --month")
 
+    # 委派順序：先把資料列補齊，再算衍生列與公式，最後才統一回補 JCIC。
+    # 1) 銀行局回補：補上更早月份仍空白的各家銀行資料，並修復當月 Top5/Top10 公式。
+    if not args.skip_bank_bureau_backfill and not args.market_only:
+        output["bank_bureau_backfill"] = run_bank_bureau_backfill_script(args, workbook_path)
+
+    # 2) 市場總計：待各家銀行資料補齊後，再重算「市場總計(銀行局)」與「銀行局」列。
+    if not args.skip_market_total:
+        output["market_total"] = run_market_total_script(args, workbook_path, target_month, backfill_base_month)
+
+    # 3) JCIC 平均每人持卡張數：整份資料與公式就緒後，最後統一回補。
     if not args.skip_jcic_avg_cards:
         if not backfill_base_month:
             raise ValueError("無法判定 JCIC 回補基期月份")
         output["jcic_avg_cards"] = run_jcic_script(args, workbook_path, backfill_base_month)
-
-    if not args.skip_market_total:
-        output["market_total"] = run_market_total_script(args, workbook_path, target_month, backfill_base_month)
-
-    if not args.skip_bank_bureau_backfill and not args.market_only:
-        output["bank_bureau_backfill"] = run_bank_bureau_backfill_script(args, workbook_path)
 
     if not args.skip_annual_sync and target_month:
         roc_year_value, _ = parse_roc_month(target_month)

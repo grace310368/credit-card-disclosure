@@ -74,6 +74,51 @@ description: 當使用者要抓取、整理、回補、同步或維護台灣銀�
 
 ---
 
+## 標準執行流程（每月更新一輪）
+
+> 直接照這個順序做，不要自己重新設計流程，也不要嘗試直接下載金管會 ZIP（見「常見卡點與 fallback」）。
+
+整體策略是「**先抓最新、以抓到的資料年月為準寫入，再回補更早缺漏，最後統一算 JCIC 與公式**」：
+
+1. **抓 10 家銀行資料**，各自輸出 JSON：
+   `python creditcardinfo/Script/<bank>_creditcard_disclosure.py --month <民國月>`
+   - bank = `ctbc / fubon / cathay / esun / taishin / dbs / ubot / sinopac / firstbank / feib`
+   - 逐支執行、各產一個 JSON（不要一次全帶，原因見「常見卡點」的檔案數限制）。
+   - 月份格式一律 `115年05月`。若不指定 `--month`，各家會回傳自己最新可得的月份。
+2. **合併成 summary JSON**（`run_all_banks.py` 的格式：results 陣列 + counts），存成 `out/summary_<yyyymm>.json`。
+3. **一條龍回寫**（建議做法）：
+   ```
+   python creditcardinfo/Script/update_credit_card_workbook.py \
+     --workbook 銀行局信用卡公開資料.xlsx \
+     --summary out/summary_<yyyymm>.json
+   ```
+   **不帶 `--month`、不加 `--skip-*`**，這支主控腳本會自動依序完成：
+   1. 由各家 `data_month` **自動推定目標月份**（取最新月；見下方「自動月份與多月份政策」）
+   2. 把該月各家銀行資料寫入 `歷史資料(年+月)` 月 block
+   3. **銀行局回補**：往前掃 `--lookback-months`（預設 24）找仍空白的更早月份，去銀行局補齊，並修復當月 Top5/Top10 公式
+   4. **市場總計**：資料補齊後重算 `市場總計(銀行局)` 與 `銀行局` 列
+   5. **JCIC 平均每人持卡張數**：最後統一回補
+   6. 年度資料完整時自動整理年度
+4. **驗證**：用 openpyxl 讀回該 `YYYYMM` 的 13 列 block，確認 10 家銀行 + `市場總計(銀行局)` + `銀行局` + `財團法人金融聯合徵信中心` 都已寫入。
+
+### 自動月份與多月份政策
+
+- 未指定 `--month` 時，`update_credit_card_workbook.py` 會由 summary 的各家 `data_month` **取最新月份**當本次目標月。
+- 各家銀行公布時間不一時（例如多數已出 `115年05月`、少數仍停在 `115年04月`）：
+  - 以**最新月**為目標月寫入；
+  - 公布較慢、月份較舊的銀行**不會被貼到最新月 block**，該格維持空白並在 warnings 中列出，
+    交由步驟 3 的銀行局回補補齊。
+
+## 執行前必檢查
+
+- [ ] **目標月份**已確認（`115年05月` 格式）；不指定就讓腳本取「最新已發布月」。
+- [ ] **中信（CTBC）本機來源檔**已就位：`ctbc_creditcard_disclosure.py` 不會上網抓，
+      需要本機 `中信信用卡<YYYYMM>.xlsx`，放到腳本會掃描的路徑（如 `creditcardinfo/input/`）。
+      **缺這個檔，ctbc 一定回 `status: failed`** —— 先請使用者上傳，不要繼續往下跑。
+- [ ] 目標月份的官方資料**確實已發布**：未發布的月抓回來會是 HTML 錯誤頁而非資料。
+
+---
+
 ## 目前資料模型的關鍵事實
 
 ### 1. 新版工作簿是單一工作表模型
@@ -385,3 +430,31 @@ description: 當使用者要抓取、整理、回補、同步或維護台灣銀�
 14. 當月轉帳卡簽帳金額
 
 只要原始檔仍保持這個版型，就應固定使用這個對照順序。
+
+---
+
+## 常見卡點與 fallback
+
+以下是實務上最容易卡住、繞路的點，處理前先看過：
+
+1. **執行工具常有 input_files 檔案數上限（如 10 個）**：不要一次帶
+   「`run_all_banks.py` + 10 支腳本 + 共用模組」一起跑，會直接被擋。
+   → 改成「逐支銀行腳本各跑一次、各產一個 JSON」，最後再合併 summary。
+
+2. **`__pycache__` / `.pyc` 可能觸發「拒絕覆寫」**（`Refusing to overwrite ... .pyc`）：
+   → 執行前設環境變數 `PYTHONDONTWRITEBYTECODE=1`，且**不要**把 `.pyc` 塞進 input_files
+     （會再撞檔案數上限）。必要時先清空 `creditcardinfo/Script/__pycache__/`。
+
+3. **不要假設執行時的 cwd 就是 repo root**（可能是暫存資料夾）：
+   → 一律用 **repo-relative 路徑**呼叫腳本（`creditcardinfo/Script/xxx.py`）；
+     不要靠「檔案已被複製到 cwd」直接用檔名執行，那會 `No such file or directory`。
+
+4. **不要自己直連下載金管會 ZIP**：URL 含中文需先 `quote()`、憑證可能
+   `CERTIFICATE_VERIFY_FAILED`、未發布月會回 HTML 導致 `BadZipFile`。
+   資料抓取一律交給各銀行腳本 / 銀行局回補腳本，不要重造下載邏輯。
+
+5. **subprocess 的中文 stdout 可能亂碼**：驗證結果請直接用 openpyxl 讀回工作簿確認，
+   不要只依賴 stdout 印出的 JSON 判斷成功與否。
+
+6. **讀大工作簿避免逐格掃描**：`歷史資料(年+月)` 上千列，逐格讀可能逾時；
+   鎖定目標 `YYYYMM` 的 block 範圍再讀，或直接解 XML，不要整表 cell-by-cell 掃。
